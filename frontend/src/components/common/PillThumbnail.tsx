@@ -92,14 +92,31 @@ export const PillThumbnail: React.FC<PillThumbnailProps> = ({
     );
   };
 
+  // Optimizar URLs de Unsplash para entregar WebP compacto con tamaño exacto
+  const optimizedImageUrl = React.useMemo(() => {
+    if (!imageUrl) return undefined;
+    if (imageUrl.includes('images.unsplash.com')) {
+      const base = imageUrl.split('?')[0];
+      return `${base}?auto=format&fit=crop&w=320&q=75`;
+    }
+    return imageUrl;
+  }, [imageUrl]);
+
+  const isHero = size === 'hero';
+
   return (
     <div
-      className={`${sizeClasses} rounded-2xl bg-slate-50 border border-slate-200/90 flex-shrink-0 flex items-center justify-center overflow-hidden transition-all shadow-2xs ${className}`}
+      className={`${sizeClasses} rounded-2xl bg-slate-50 border border-slate-200/90 flex-shrink-0 flex items-center justify-center overflow-hidden transition-colors shadow-2xs ${className}`}
     >
-      {imageUrl && !imageError ? (
+      {optimizedImageUrl && !imageError ? (
         <img
-          src={imageUrl}
+          src={optimizedImageUrl}
           alt={name}
+          width={isHero ? 320 : 128}
+          height={isHero ? 140 : 128}
+          loading={isHero ? 'eager' : 'lazy'}
+          decoding="async"
+          fetchPriority={isHero ? 'high' : 'auto'}
           onError={() => setImageError(true)}
           className="w-full h-full object-cover"
         />

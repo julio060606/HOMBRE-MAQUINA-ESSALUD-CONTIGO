@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { usePatient } from '../../context/PatientContext';
 import { useToast } from '../../context/ToastContext';
 import { 
@@ -44,10 +44,13 @@ export const PatientSimulatorPage: React.FC = () => {
   const { activePatient, setActivePatient } = usePatient();
   const toast = useToast();
   const [currentPatient, setCurrentPatient] = useState<Patient | null>(activePatient);
+  const [isBootstrapping, setIsBootstrapping] = useState(!activePatient);
+  const [isDataLoaded, setIsDataLoaded] = useState(false);
   const [intakes, setIntakes] = useState<PillIntake[]>([]);
   const [upcomingAppt, setUpcomingAppt] = useState<Appointment | null>(null);
   const [isSuccessAnimated, setIsSuccessAnimated] = useState(false);
   const [isSosSent, setIsSosSent] = useState(false);
+  const isFetchingRef = useRef(false);
 
   // Modal de Código Familiar
   const [isCodeModalOpen, setIsCodeModalOpen] = useState(false);
@@ -82,50 +85,68 @@ export const PatientSimulatorPage: React.FC = () => {
 
   // 1. Cargar paciente inicial mediante código guardado en localStorage o fallback
   useEffect(() => {
+    if (activePatient) {
+      setCurrentPatient(activePatient);
+      setIsBootstrapping(false);
+      return;
+    }
+
     const savedCode = localStorage.getItem('essalud_senior_family_code') || 'FAM-8492';
-    if (!currentPatient) {
-      patientService.linkPatientByFamilyCode(savedCode)
-        .then(({ patient }) => {
-          setCurrentPatient(patient);
-          setActivePatient(patient);
-        })
-        .catch(() => {
-          patientService.getPatients().then(pats => {
-            if (pats.length > 0) {
+    let cancelled = false;
+
+    patientService.linkPatientByFamilyCode(savedCode)
+      .then(({ patient }) => {
+        if (cancelled) return;
+        setCurrentPatient(patient);
+        setActivePatient(patient);
+      })
+      .catch(() => {
+        patientService.getPatients()
+          .then(pats => {
+            if (!cancelled && pats.length > 0) {
               setCurrentPatient(pats[0]);
               setActivePatient(pats[0]);
             }
-          });
-        });
-    } else {
-      setCurrentPatient(activePatient);
-    }
-  }, [activePatient]);
-
-  // 2. Función de recarga de datos médicos en vivo
-  const loadData = (patientId?: string) => {
-    const id = patientId || currentPatient?.id;
-    if (!id) return;
-    
-    medicationService.getTodayIntakes(id)
-      .then(setIntakes)
-      .catch(err => console.error('Error al cargar tomas:', err));
-
-    appointmentService.getAppointments(id)
-      .then(appts => {
-        const nextAppt = appts.find(a => a.status === 'PROGRAMADA') || appts[0] || null;
-        setUpcomingAppt(nextAppt);
+          })
+          .catch(() => {});
       })
-      .catch(err => console.error('Error al cargar citas:', err));
+      .finally(() => {
+        if (!cancelled) setIsBootstrapping(false);
+      });
 
-    settingsService.getSettings(id)
-      .then(setClinicalSettings)
-      .catch(err => console.error('Error al cargar ajustes clínicos:', err));
-  };
+    return () => {
+      cancelled = true;
+    };
+  }, [activePatient, setActivePatient]);
 
-  // 3. Sincronización en Tiempo Real (BroadcastChannel + Heartbeat cada 3s)
+  // 2. Función de recarga paralela de datos médicos en vivo (evita duplicados y cascadas)
+  const loadData = useCallback(async (patientId?: string) => {
+    const id = patientId || currentPatient?.id;
+    if (!id || isFetchingRef.current) return;
+    isFetchingRef.current = true;
+
+    try {
+      const [intakesRes, apptsRes, settingsRes] = await Promise.allSettled([
+        medicationService.getTodayIntakes(id),
+        appointmentService.getAppointments(id),
+        settingsService.getSettings(id),
+      ]);
+
+      if (intakesRes.status === 'fulfilled') setIntakes(intakesRes.value);
+      if (apptsRes.status === 'fulfilled') {
+        const appts = apptsRes.value;
+        setUpcomingAppt(appts.find(a => a.status === 'PROGRAMADA') || appts[0] || null);
+      }
+      if (settingsRes.status === 'fulfilled') setClinicalSettings(settingsRes.value);
+    } finally {
+      isFetchingRef.current = false;
+      setIsDataLoaded(true);
+    }
+  }, [currentPatient?.id]);
+
+  // 3. Sincronización en Tiempo Real (BroadcastChannel instantáneo + Polling conservador cada 15s)
   useEffect(() => {
-    if (!currentPatient) return;
+    if (!currentPatient?.id) return;
     loadData(currentPatient.id);
 
     const unsub = syncEvents.subscribe(() => {
@@ -134,13 +155,13 @@ export const PatientSimulatorPage: React.FC = () => {
 
     const interval = setInterval(() => {
       loadData(currentPatient.id);
-    }, 3500);
+    }, 15000);
 
     return () => {
       unsub();
       clearInterval(interval);
     };
-  }, [currentPatient?.id]);
+  }, [currentPatient?.id, loadData]);
 
   // Manejador para conectar por Código
   const handleConnectByCode = async (codeToUse?: string) => {
@@ -473,6 +494,27 @@ export const PatientSimulatorPage: React.FC = () => {
     }, 4000);
   };
 
+  if (isBootstrapping) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex flex-col lg:flex-row items-center justify-center gap-6 p-3 sm:p-6 font-sans antialiased">
+        <div className="w-full max-w-[390px] lg:max-w-[430px] h-[540px] bg-white border border-slate-200/90 rounded-[32px] p-5 shadow-lg flex-shrink-0 flex flex-col justify-between">
+          <div className="h-8 bg-slate-100 rounded-xl w-2/3" />
+          <div className="h-20 bg-slate-100 rounded-2xl w-full" />
+          <div className="h-44 bg-slate-100 rounded-2xl w-full" />
+          <div className="h-28 bg-slate-100 rounded-2xl w-full" />
+        </div>
+        <div className="w-full max-w-[380px] sm:max-w-[400px] bg-slate-900 rounded-[44px] p-2.5 sm:p-3 shadow-2xl border-2 sm:border-4 border-slate-800 flex-shrink-0">
+          <div className="bg-[#FAFBFD] rounded-[36px] h-[640px] sm:h-[660px] max-h-[92vh] p-4 flex flex-col justify-between">
+            <div className="h-10 bg-slate-100 rounded-xl w-full" />
+            <div className="flex-1 my-3 bg-slate-100 rounded-3xl w-full" />
+            <div className="h-14 bg-blue-50 rounded-2xl w-full mb-2" />
+            <div className="h-16 bg-rose-100 rounded-2xl w-full" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!currentPatient) {
     return (
       <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4 text-white font-sans">
@@ -659,7 +701,7 @@ export const PatientSimulatorPage: React.FC = () => {
               className="p-2.5 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 transition-all flex items-center gap-2 shadow-2xs"
               title="Simula 5 minutos después de la hora programada (Dentro de los +-20 min)"
             >
-              <div className="w-3 h-3 rounded-full bg-emerald-500 flex-shrink-0 animate-ping"></div>
+              <div className="w-3 h-3 rounded-full bg-emerald-500 flex-shrink-0"></div>
               <div className="text-left">
                 <div className="leading-none">🟢 En Hora</div>
                 <span className="text-[10px] font-normal text-emerald-800 font-sans">
@@ -828,8 +870,14 @@ export const PatientSimulatorPage: React.FC = () => {
             {/* ============================================================== */}
             {/* BLOQUE 1: CARD HERO DE LA PASTILLA (TEXTO ARRIBA A LA IZQ.)   */}
             {/* ============================================================== */}
-            {!allTaken && currentMedicine ? (
-              <div className={`rounded-3xl p-3 sm:p-3.5 border-2 transition-all flex flex-col justify-between flex-1 min-h-0 ${boxStyles.border}`}>
+            {!isDataLoaded ? (
+              <div className="rounded-3xl p-4 border-2 border-slate-200 bg-white flex flex-col justify-between flex-1 min-h-0">
+                <div className="h-7 bg-slate-100 rounded-xl w-3/4" />
+                <div className="my-2 flex-1 min-h-[95px] max-h-[145px] bg-slate-100 rounded-2xl w-full" />
+                <div className="h-16 bg-slate-200 rounded-2xl w-full" />
+              </div>
+            ) : !allTaken && currentMedicine ? (
+              <div className={`rounded-3xl p-3 sm:p-3.5 border-2 transition-colors flex flex-col justify-between flex-1 min-h-0 ${boxStyles.border}`}>
                 
                 {/* 1. TEXTO ENCIMA DE LA IMAGEN Y EN LA ESQUINA IZQUIERDA */}
                 <div className="flex items-start justify-between gap-2">
@@ -900,7 +948,7 @@ export const PatientSimulatorPage: React.FC = () => {
                   ) : timeState === 'EARLY' ? (
                     <button
                       onClick={handleTakeStepMedicine}
-                      className="w-full h-16 bg-slate-200 hover:bg-amber-100 text-slate-600 hover:text-amber-950 border-2 border-slate-300 rounded-2xl font-heading font-black text-sm sm:text-base tracking-wider uppercase flex items-center justify-center gap-2.5 transition-all cursor-not-allowed shadow-xs"
+                      className="w-full h-16 bg-slate-200 hover:bg-amber-100 text-slate-600 hover:text-amber-950 border-2 border-slate-300 rounded-2xl font-heading font-black text-sm sm:text-base tracking-wider uppercase flex items-center justify-center gap-2.5 transition-colors cursor-not-allowed shadow-xs"
                       title="Bloqueado por seguridad: Aún no es la hora de tomar"
                     >
                       <Lock className="w-6 h-6 text-amber-700" />
@@ -912,7 +960,7 @@ export const PatientSimulatorPage: React.FC = () => {
                       <button
                         onClick={handleTakeStepMedicine}
                         disabled={isSuccessAnimated}
-                        className={`w-full h-16 active:scale-98 text-white rounded-2xl font-heading font-black text-base sm:text-lg tracking-wider uppercase flex items-center justify-center gap-3 shadow-lg transition-all ${
+                        className={`w-full h-16 active:scale-98 text-white rounded-2xl font-heading font-black text-base sm:text-lg tracking-wider uppercase flex items-center justify-center gap-3 shadow-lg transition-colors ${
                           timeState === 'CRITICAL_DELAY'
                             ? 'bg-rose-600 hover:bg-rose-700 ring-4 ring-rose-400'
                             : timeState === 'LATE_WARNING'
@@ -988,13 +1036,13 @@ export const PatientSimulatorPage: React.FC = () => {
             <div>
               <button
                 onClick={handleSos}
-                className={`w-full h-16 active:scale-98 text-white rounded-2xl font-heading font-black text-base sm:text-lg tracking-wider uppercase flex items-center justify-center gap-3 shadow-lg transition-all ${
+                className={`w-full h-16 active:scale-98 text-white rounded-2xl font-heading font-black text-base sm:text-lg tracking-wider uppercase flex items-center justify-center gap-3 shadow-lg transition-colors ${
                   isSosSent 
-                    ? 'bg-rose-900 text-white animate-pulse' 
+                    ? 'bg-rose-900 text-white' 
                     : 'bg-[#D92D20] hover:bg-[#B42318]'
                 }`}
               >
-                <PhoneCall className="w-7 h-7 animate-bounce" />
+                <PhoneCall className="w-7 h-7" />
                 <span>{isSosSent ? '¡AVISANDO A TU FAMILIA...!' : '🚨 3. PEDIR AUXILIO A MI FAMILIA'}</span>
               </button>
             </div>
